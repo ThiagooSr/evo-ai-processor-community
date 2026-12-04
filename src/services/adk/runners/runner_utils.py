@@ -49,6 +49,11 @@ from src.services.temp_limits_service import check_session_limit
 from src.services.session_service import SessionLimitExceeded
 from datetime import datetime
 from fastapi import HTTPException
+from src.services.adk.runners.audio_transcription import (
+    extract_openai_transcription_key,
+    needs_audio_transcription,
+    transcribe_audio_bytes,
+)
 
 logger = setup_logger(__name__)
 
@@ -261,6 +266,42 @@ class RunnerUtils:
                 await session_service.append_event(session, new_metadata_event)
                 logger.info(f"[RunnerUtils] ✅ Stored metadata '{key}' in session state via ADK")
 
+    async def _resolve_audio_transcription_context(
+        self, agent_id: str
+    ) -> Tuple[bool, Optional[str]]:
+        """Check whether this agent needs Whisper audio transcription and resolve an OpenAI key."""
+        db = getattr(self, "db", None)
+        if db is None or not agent_id:
+            return False, None
+
+        try:
+            agent = await get_agent(db, agent_id)
+            if not agent:
+                return False, None
+
+            model_name = getattr(agent, "model", None)
+            if not needs_audio_transcription(model_name):
+                return False, None
+
+            from src.services.adk.agents.agent_utils import get_api_key
+
+            agent_api_key, provider = await get_api_key(db, agent)
+            openai_key = extract_openai_transcription_key(
+                agent_api_key, provider, model_name
+            )
+            if not openai_key:
+                logger.warning(
+                    f"Agent {agent_id} ({model_name}) needs audio transcription but no OpenAI API key was found"
+                )
+                return False, None
+
+            return True, openai_key
+        except Exception as exc:
+            logger.warning(
+                f"Failed to resolve audio transcription context for agent {agent_id}: {exc}"
+            )
+            return False, None
+
     async def process_files(
         self,
         files: Optional[List],
@@ -275,6 +316,8 @@ class RunnerUtils:
 
         if files and len(files) > 0:
             inlined_bytes = 0
+            transcription_ctx: Optional[Tuple[bool, Optional[str]]] = None
+
             for file_data in files:
                 try:
                     # Check if file is audio
@@ -294,31 +337,57 @@ class RunnerUtils:
                         )
                     )
 
-                    # EVO-2181: add the file to the content parts so the model
-                    # actually receives it. This append used to be gated behind
-                    # `if is_audio`, so an image was blobbed and saved to the
-                    # artifact store but never handed to the LLM -> the agent
-                    # replied "No content to process".
-                    #
-                    # It runs before save_artifact on purpose: the bytes are
-                    # already in hand, and a failure while storing them must not
-                    # cost the model its copy of the file and bring this very bug
-                    # back.
-                    skip_reason = self._inline_skip_reason(
-                        file_data.content_type, len(file_bytes), inlined_bytes
-                    )
-                    if skip_reason:
-                        logger.warning(
-                            f"File {file_data.filename} ({file_data.content_type}) not sent"
-                            f" to the model: {skip_reason}. Still saved as an artifact."
+                    # For non-audio-native models (e.g. OpenAI gpt-4.1-mini), transcribe audio via
+                    # Whisper and pass the text instead of raw audio/ogg inline_data.
+                    transcribed_audio = False
+                    if is_audio:
+                        if transcription_ctx is None:
+                            transcription_ctx = await self._resolve_audio_transcription_context(
+                                agent_id
+                            )
+                        should_transcribe, openai_key = transcription_ctx
+                        if should_transcribe and openai_key:
+                            transcript = await transcribe_audio_bytes(
+                                file_bytes=file_bytes,
+                                filename=file_data.filename,
+                                content_type=file_data.content_type,
+                                api_key=openai_key,
+                            )
+                            if transcript:
+                                transcribed_texts.append(
+                                    f"[Áudio do cliente]: {transcript}"
+                                )
+                                transcribed_audio = True
+                                logger.info(
+                                    f"Transcribed audio {file_data.filename} via Whisper ({len(transcript)} chars)"
+                                )
+
+                    if not transcribed_audio:
+                        # EVO-2181: add the file to the content parts so the model
+                        # actually receives it. This append used to be gated behind
+                        # `if is_audio`, so an image was blobbed and saved to the
+                        # artifact store but never handed to the LLM -> the agent
+                        # replied "No content to process".
+                        #
+                        # It runs before save_artifact on purpose: the bytes are
+                        # already in hand, and a failure while storing them must not
+                        # cost the model its copy of the file and bring this very bug
+                        # back.
+                        skip_reason = self._inline_skip_reason(
+                            file_data.content_type, len(file_bytes), inlined_bytes
                         )
-                    else:
-                        inlined_bytes += len(file_bytes)
-                        file_parts.append(file_part)
-                        logger.info(
-                            f"Added {'audio' if is_audio else 'file'} {file_data.filename}"
-                            f" ({file_data.content_type}) to content parts for LLM processing"
-                        )
+                        if skip_reason:
+                            logger.warning(
+                                f"File {file_data.filename} ({file_data.content_type}) not sent"
+                                f" to the model: {skip_reason}. Still saved as an artifact."
+                            )
+                        else:
+                            inlined_bytes += len(file_bytes)
+                            file_parts.append(file_part)
+                            logger.info(
+                                f"Added {'audio' if is_audio else 'file'} {file_data.filename}"
+                                f" ({file_data.content_type}) to content parts for LLM processing"
+                            )
 
                     # Always save to artifacts for reference
                     await artifacts_service.save_artifact(
@@ -465,10 +534,14 @@ class RunnerUtils:
     ) -> Optional[Content]:
         """Create content with message, file parts, and transcribed audio texts."""
         # Build full message with transcribed audio texts
-        full_message = message
+        full_message = message or ""
         if transcribed_texts:
             transcriptions = "\n\n".join(transcribed_texts)
-            full_message += f"\n\n{transcriptions}"
+            full_message = (
+                f"{full_message}\n\n{transcriptions}"
+                if full_message.strip()
+                else transcriptions
+            )
 
         # If both message and transcriptions are empty, and no file parts, return None
         if not full_message.strip() and not file_parts:
