@@ -125,7 +125,6 @@ def _registrar_no_crm(nome: str, telefone: str, template_name: str, meta_msg_id:
     """
     crm_url = os.getenv("CRM_URL", "https://crm.kaiabi.com").rstrip("/")
     crm_token = os.getenv("CRM_API_TOKEN", "").strip()
-    crm_account_id = os.getenv("CRM_ACCOUNT_ID", "1").strip()
     crm_inbox_id = os.getenv("CRM_INBOX_ID", "").strip()
 
     if not crm_token or not crm_inbox_id:
@@ -265,7 +264,6 @@ def _registrar_no_pipeline(conv_id: int) -> bool:
 
     # ── 1. Resolver o pipeline ──────────────────────────────────────────────
     pipeline_id   = pipeline_id_env if pipeline_id_env else None
-    pipeline_data = None
 
     if not pipeline_id:
         try:
@@ -289,7 +287,6 @@ def _registrar_no_pipeline(conv_id: int) -> bool:
                     matched = pipelines[0]
 
                 pipeline_id   = matched.get("id")
-                pipeline_data = matched
                 logger.info(
                     f"[CRM Pipeline] Pipeline selecionado: id={pipeline_id} | nome='{matched.get('name')}'"
                 )
