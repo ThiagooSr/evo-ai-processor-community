@@ -264,7 +264,6 @@ def _registrar_no_pipeline(conv_id: int) -> bool:
 
     # ── 1. Resolver o pipeline ──────────────────────────────────────────────
     pipeline_id   = pipeline_id_env if pipeline_id_env else None
-    pipeline_data = None
 
     if not pipeline_id:
         try:
