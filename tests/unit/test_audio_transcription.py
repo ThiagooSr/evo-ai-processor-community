@@ -17,8 +17,10 @@ assert _SPEC and _SPEC.loader
 _SPEC.loader.exec_module(_MOD)
 
 extract_openai_transcription_key = _MOD.extract_openai_transcription_key
+is_video_media = _MOD.is_video_media
 needs_audio_transcription = _MOD.needs_audio_transcription
 normalize_whisper_filename = _MOD.normalize_whisper_filename
+supports_inline_video = _MOD.supports_inline_video
 transcribe_audio_bytes = _MOD.transcribe_audio_bytes
 
 
@@ -34,6 +36,22 @@ class AudioTranscriptionTests(unittest.TestCase):
         self.assertFalse(needs_audio_transcription("openai/gpt-4o-realtime-preview"))
         self.assertFalse(needs_audio_transcription(""))
         self.assertFalse(needs_audio_transcription(None))
+
+    def test_supports_inline_video_and_video_detection(self):
+        self.assertFalse(supports_inline_video("openai/gpt-4.1"))
+        self.assertFalse(supports_inline_video("openai/gpt-4.1-mini"))
+        self.assertFalse(supports_inline_video("gpt-4o"))
+        self.assertFalse(supports_inline_video("anthropic/claude-3-7-sonnet"))
+        self.assertTrue(supports_inline_video("gemini/gemini-2.5-flash"))
+        self.assertTrue(supports_inline_video("gemini-2.5-pro"))
+        self.assertTrue(supports_inline_video(None))
+        self.assertTrue(supports_inline_video(""))
+
+        self.assertTrue(is_video_media("video/mp4", "clip.mp4"))
+        self.assertTrue(is_video_media("video/quicktime; codecs=avc1", "file"))
+        self.assertTrue(is_video_media("application/octet-stream", "video_whatsapp.mp4"))
+        self.assertFalse(is_video_media("image/jpeg", "photo.jpg"))
+        self.assertFalse(is_video_media("audio/ogg", "voice.ogg"))
 
     def test_normalize_whisper_filename_handles_missing_extensions_and_codecs(self):
         self.assertEqual(

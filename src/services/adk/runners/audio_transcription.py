@@ -69,6 +69,46 @@ def needs_audio_transcription(model_name: Optional[str]) -> bool:
     return True
 
 
+_VIDEO_EXTENSIONS = (
+    ".mp4",
+    ".mov",
+    ".avi",
+    ".mkv",
+    ".webm",
+    ".3gp",
+    ".m4v",
+)
+
+
+def is_video_media(content_type: Optional[str], filename: Optional[str] = None) -> bool:
+    """Return True when the attachment is a video file based on MIME type or extension."""
+    if content_type:
+        main_mime = content_type.split(";")[0].strip().lower()
+        if main_mime.startswith("video/"):
+            return True
+    if filename and filename.strip().lower().endswith(_VIDEO_EXTENSIONS):
+        return True
+    return False
+
+
+def supports_inline_video(model_name: Optional[str]) -> bool:
+    """Return True only when the target LLM natively accepts video_url / inline video blobs.
+
+    OpenAI Chat Completions models (gpt-4.1, gpt-4.1-mini, gpt-4o, etc.) reject
+    `video_url` with HTTP 400 BadRequestError — and because ADK persists the event
+    in the session history, a single video breaks every subsequent turn for that
+    conversation until the session is cleared. Gemini models support inline video.
+    """
+    if not model_name or not isinstance(model_name, str):
+        return True
+
+    normalized = model_name.strip().lower()
+    if not normalized:
+        return True
+
+    return "gemini" in normalized
+
+
 def normalize_whisper_filename(
     filename: Optional[str], content_type: Optional[str]
 ) -> Tuple[str, str]:

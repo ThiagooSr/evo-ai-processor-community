@@ -51,7 +51,9 @@ from datetime import datetime
 from fastapi import HTTPException
 from src.services.adk.runners.audio_transcription import (
     extract_openai_transcription_key,
+    is_video_media,
     needs_audio_transcription,
+    supports_inline_video,
     transcribe_audio_bytes,
 )
 
@@ -266,6 +268,21 @@ class RunnerUtils:
                 await session_service.append_event(session, new_metadata_event)
                 logger.info(f"[RunnerUtils] ✅ Stored metadata '{key}' in session state via ADK")
 
+    async def _resolve_agent_model_name(self, agent_id: str) -> Optional[str]:
+        """Resolve the configured LLM model name for an agent, or None if unavailable."""
+        db = getattr(self, "db", None)
+        if db is None or not agent_id:
+            return None
+
+        try:
+            agent = await get_agent(db, agent_id)
+            return getattr(agent, "model", None) if agent else None
+        except Exception as exc:
+            logger.warning(
+                f"Failed to resolve model name for agent {agent_id}: {exc}"
+            )
+            return None
+
     async def _resolve_audio_transcription_context(
         self, agent_id: str
     ) -> Tuple[bool, Optional[str]]:
@@ -317,16 +334,21 @@ class RunnerUtils:
         if files and len(files) > 0:
             inlined_bytes = 0
             transcription_ctx: Optional[Tuple[bool, Optional[str]]] = None
+            resolved_model_name: Optional[str] = None
+            model_name_checked = False
 
             for file_data in files:
                 try:
-                    # Check if file is audio
+                    # Check if file is audio or video
                     is_audio = self._is_audio_file(
+                        file_data.content_type, file_data.filename
+                    )
+                    is_video = not is_audio and is_video_media(
                         file_data.content_type, file_data.filename
                     )
 
                     logger.info(
-                        f"Processing file: {file_data.filename} (type: {file_data.content_type}, is_audio: {is_audio})"
+                        f"Processing file: {file_data.filename} (type: {file_data.content_type}, is_audio: {is_audio}, is_video: {is_video})"
                     )
 
                     file_bytes = base64.b64decode(file_data.data)
@@ -339,7 +361,7 @@ class RunnerUtils:
 
                     # For non-audio-native models (e.g. OpenAI gpt-4.1-mini), transcribe audio via
                     # Whisper and pass the text instead of raw audio/ogg inline_data.
-                    transcribed_audio = False
+                    handled_as_text = False
                     if is_audio:
                         if transcription_ctx is None:
                             transcription_ctx = await self._resolve_audio_transcription_context(
@@ -357,12 +379,33 @@ class RunnerUtils:
                                 transcribed_texts.append(
                                     f"[Áudio do cliente]: {transcript}"
                                 )
-                                transcribed_audio = True
+                                handled_as_text = True
                                 logger.info(
                                     f"Transcribed audio {file_data.filename} via Whisper ({len(transcript)} chars)"
                                 )
 
-                    if not transcribed_audio:
+                    # For non-video-native models (e.g. OpenAI gpt-4.1 / gpt-4.1-mini), never
+                    # inline video/* blobs: LiteLLM emits a `video_url` content part that OpenAI
+                    # rejects with 400 BadRequestError and poisons all future turns of the session.
+                    if is_video:
+                        if not model_name_checked:
+                            resolved_model_name = await self._resolve_agent_model_name(
+                                agent_id
+                            )
+                            model_name_checked = True
+                        if resolved_model_name and not supports_inline_video(
+                            resolved_model_name
+                        ):
+                            transcribed_texts.append(
+                                "[Vídeo enviado pelo cliente: o assistente virtual não consegue assistir vídeos]"
+                            )
+                            handled_as_text = True
+                            logger.info(
+                                f"Skipped inline video {file_data.filename} ({file_data.content_type}) "
+                                f"for non-video model {resolved_model_name}; passed text placeholder"
+                            )
+
+                    if not handled_as_text:
                         # EVO-2181: add the file to the content parts so the model
                         # actually receives it. This append used to be gated behind
                         # `if is_audio`, so an image was blobbed and saved to the
