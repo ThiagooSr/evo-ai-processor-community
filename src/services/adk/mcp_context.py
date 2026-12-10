@@ -140,11 +140,17 @@ async def mcp_context(
             )
         else:
             headers = server_cfg.get("headers", {})
+            sse_timeout = float(connection_timeout) if connection_timeout else 30.0
+            sse_read_timeout = float(max(sse_timeout, 300.0))
             logger.info(
-                f"Using SSE for {url}. Headers: {list(headers.keys())}"
+                f"Using SSE for {url}. Headers: {list(headers.keys())}, "
+                f"timeout={sse_timeout}s, sse_read_timeout={sse_read_timeout}s"
             )
             params = SseConnectionParams(
-                url=server_cfg["url"], headers=headers
+                url=server_cfg["url"],
+                headers=headers,
+                timeout=sse_timeout,
+                sse_read_timeout=sse_read_timeout,
             )
     else:  # Local server (Stdio)
         command = server_cfg.get("command", "npx")
