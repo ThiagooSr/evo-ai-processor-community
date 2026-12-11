@@ -109,7 +109,46 @@ class EvoAuthMiddleware(BaseHTTPMiddleware):
                         db.close()
                 else:
                     logger.warning(f"EvoAuth: Could not extract agent_id from /sync/ path: {request.url.path}")
-        
+
+        # For agent routes (e.g. /api/v1/a2a/{agent_id}), validate X-API-Key directly against
+        # the local Agent API Key before consulting evo-auth:3001. Agent bots always send
+        # X-API-Key, which evo-auth never recognizes (always 401, or 503 if evo-auth is slow).
+        x_api_key = request.headers.get("x-api-key")
+        if x_api_key:
+            agent_id = self._extract_agent_id_from_path(request.url.path)
+            if agent_id:
+                db = next(get_db())
+                try:
+                    validation_result = await agent_service.validate_agent_api_key(
+                        db, agent_id, x_api_key
+                    )
+                    if validation_result and validation_result.get("valid"):
+                        agent_context = {
+                            "agent_id": validation_result.get("agent_id"),
+                            "agent_name": validation_result.get("agent_name"),
+                            "is_agent_bot": True,
+                            "token_info": {
+                                "access_token": x_api_key,
+                                "type": "agent_api_key"
+                            }
+                        }
+
+                        request.state.user_context = agent_context
+                        request.state.current_user = agent_context
+
+                        logger.info(
+                            f"EvoAuth: Successfully authenticated Agent Bot {validation_result.get('agent_name')} via X-API-Key"
+                        )
+
+                        return await call_next(request)
+                except AgentValidationError as e:
+                    logger.error(f"EvoAuth: infra error validating Agent API Key via X-API-Key: {e}")
+                    return self._service_unavailable_response("Agent authentication temporarily unavailable")
+                except Exception as e:
+                    logger.warning(f"EvoAuth: Agent API Key validation via X-API-Key failed: {e}")
+                finally:
+                    db.close()
+
         # Extract token
         token, token_type = self._extract_token(request)
         if not token:

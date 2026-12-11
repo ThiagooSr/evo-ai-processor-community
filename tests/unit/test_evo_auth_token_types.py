@@ -77,6 +77,11 @@ def build_client(auth_response):
     async def sync(session_id: str, request: Request):
         return {"token_info": request.state.user_context["token_info"]}
 
+    # The route evo-bot-runtime calls with X-API-Key (ai_adapter.go)
+    @app.post("/api/v1/a2a/{agent_id}")
+    async def a2a(agent_id: str, request: Request):
+        return {"token_info": request.state.user_context["token_info"]}
+
     app.add_middleware(EvoAuthMiddleware)
 
     auth_service = MagicMock()
@@ -218,6 +223,53 @@ class TestAgentApiKeySyncPath:
         response = client.post(f"/api/v1/sessions/sync/{SESSION_ID}")
 
         assert response.status_code == 401
+
+
+class TestAgentApiKeyA2APath:
+    def test_x_api_key_authenticates_on_a2a_route_without_calling_evo_auth(self):
+        """evo-bot-runtime sends X-API-Key on /api/v1/a2a/{agent_id}; short-circuit
+        local DB validation so evo-auth latency/503s never drop bot replies."""
+        client, auth_service = build_client(None)
+
+        with patch(
+            "src.middleware.evo_auth.get_auth_service", return_value=auth_service
+        ) as get_auth, patch("src.middleware.evo_auth.get_db") as get_db, patch(
+            "src.middleware.evo_auth.agent_service.validate_agent_api_key",
+            AsyncMock(return_value={"valid": True, "agent_id": AGENT_ID, "agent_name": "suporte_kaiabi"}),
+        ):
+            get_db.return_value = iter([MagicMock()])
+            response = client.post(
+                f"/api/v1/a2a/{AGENT_ID}",
+                headers={"X-API-Key": "agent-api-key"},
+            )
+
+        assert response.status_code == 200
+        assert response.json()["token_info"] == {
+            "access_token": "agent-api-key",
+            "type": "agent_api_key",
+        }
+        get_auth.assert_not_called()
+
+    def test_x_api_key_on_a2a_falls_back_to_evo_auth_when_not_an_agent_key(self):
+        """If X-API-Key is actually a user api_access_token, fall through to evo-auth."""
+        auth_response = EvoAuthResponse(**API_ACCESS_TOKEN_PAYLOAD)
+        client, auth_service = build_client(auth_response)
+
+        with patch(
+            "src.middleware.evo_auth.get_auth_service", return_value=auth_service
+        ) as get_auth, patch("src.middleware.evo_auth.get_db") as get_db, patch(
+            "src.middleware.evo_auth.agent_service.validate_agent_api_key",
+            AsyncMock(return_value=None),
+        ):
+            get_db.return_value = iter([MagicMock()])
+            response = client.post(
+                f"/api/v1/a2a/{AGENT_ID}",
+                headers={"X-API-Key": "90c737e950aabbccdd"},
+            )
+
+        assert response.status_code == 200
+        assert response.json()["token_info"]["type"] == "api_access_token"
+        get_auth.assert_called_once()
 
 
 class TestWebSocketTokenTypes:
